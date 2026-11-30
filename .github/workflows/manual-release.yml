@@ -78,7 +78,7 @@ jobs:
       - name: 'Retrieve GPG Credentials'
         id: retrieve-gpg-credentials
         # https://github.com/rancher-eio/read-vault-secrets/commits
-        uses: rancher-eio/read-vault-secrets@4c8f4e741954651c502bb7739c46ae1bad26b44d # @main
+        uses: rancher-eio/read-vault-secrets@282ca339e6cd3a2dd7ad92448b9389de9c88222a # @main
         with:
           secrets: |
             secret/data/github/repo/${{ github.repository }}/signing/gpg passphrase | GPG_PASSPHRASE ;
@@ -87,7 +87,7 @@ jobs:
       - name: 'Setup Go'
         id: setup-go
         # https://github.com/actions/setup-go/releases
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: tags/${{ steps.create-push-tag.outputs.tag }}/go.mod
           cache-dependency-path: tags/${{ steps.create-push-tag.outputs.tag }}/go.sum
