@@ -75,14 +75,27 @@ export function checkSpelling(text, repoRoot = process.cwd()) {
 }
 
 /**
+ * Describes the product boundary for validation errors using the resolved roots.
+ * @param {Array<string>} [productRoots]
+ * @returns {string}
+ */
+function describeProductBoundary(productRoots) {
+  if (Array.isArray(productRoots) && productRoots.length > 0) {
+    return `outside product roots: ${productRoots.map((r) => `'${r}'`).join(', ')}`;
+  }
+  return 'outside the product roots';
+}
+
+/**
  * Validates a candidate commit message against conventional commit format and repository boundaries.
  * @param {object} params
  * @param {string} params.message
  * @param {boolean} params.affectsProduct
  * @param {boolean} [params.isMerge]
+ * @param {Array<string>} [params.productRoots] - Resolved product roots, named in boundary errors
  * @returns {{valid: boolean, reason?: string}}
  */
-export function validateCommitMessage({ message, affectsProduct, isMerge = false }) {
+export function validateCommitMessage({ message, affectsProduct, isMerge = false, productRoots }) {
   if (!message || !message.trim()) {
     return { valid: false, reason: 'Missing commit message.' };
   }
@@ -114,8 +127,7 @@ export function validateCommitMessage({ message, affectsProduct, isMerge = false
     if (type === 'feat' || type === 'refactor' || type === 'fix' || hasBreakingIndicator) {
       return {
         valid: false,
-        reason:
-          "Non-product change (outside 'internal/') must NOT use 'feat', 'refactor', 'fix', or '!' breaking-change indicators.",
+        reason: `Non-product change (${describeProductBoundary(productRoots)}) must NOT use 'feat', 'refactor', 'fix', or '!' breaking-change indicators.`,
       };
     }
   }
@@ -142,6 +154,7 @@ export function validateCommitTitle(title, affectsProduct, isMerge = false) {
  * @param {boolean} params.affectsProduct
  * @param {Function} [params.checkSpellingFn]
  * @param {string} [params.repoRoot]
+ * @param {Array<string>} [params.productRoots] - Resolved product roots, named in boundary errors
  * @returns {Promise<{valid: boolean, reason?: string}>}
  */
 export async function validateCommit({
@@ -151,10 +164,11 @@ export async function validateCommit({
   checkSpellingFn = checkSpelling,
   repoRoot = null,
   git = simpleGit(),
+  productRoots,
 }) {
   const root = repoRoot || (await getRepoRoot(git));
 
-  const syncResult = validateCommitMessage({ message, affectsProduct, isMerge });
+  const syncResult = validateCommitMessage({ message, affectsProduct, isMerge, productRoots });
   if (!syncResult.valid) {
     return syncResult;
   }
@@ -260,6 +274,7 @@ export async function createCommit({
     checkSpellingFn,
     repoRoot: root,
     git,
+    productRoots: roots,
   });
   if (!validation.valid) {
     throw new Error(validation.reason);

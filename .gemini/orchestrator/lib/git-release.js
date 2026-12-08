@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileAffectsProduct, resolveProductRoots } from '../../skills/git/scripts/product-roots.js';
-import { validateCommitTitle } from '../../skills/git/scripts/commit.js';
+import { validateCommitMessage } from '../../skills/git/scripts/commit.js';
 import { getRepoRoot } from './utils.js';
 
 const MAX_BUFFER = 10 * 1024 * 1024;
@@ -82,8 +82,14 @@ export async function affectsProductFiles({ repoRoot, files } = {}) {
  */
 export async function validateMessage(message, options = {}) {
   const isProduct = await affectsProductFiles(options);
-  const title = (message || '').split(/\r?\n/)[0].trim();
-  return validateCommitTitle(title, isProduct, false);
+  const { roots } = resolveProductRoots(await resolveRoot(options.repoRoot));
+  // Validate the full message so a `BREAKING CHANGE:` footer in the body is still detected.
+  return validateCommitMessage({
+    message: message || '',
+    affectsProduct: isProduct,
+    isMerge: false,
+    productRoots: roots,
+  });
 }
 
 /**
