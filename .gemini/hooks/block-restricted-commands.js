@@ -518,7 +518,10 @@ function extractExecutables(tokens, depth = 0) {
           payloadFoundInWrapper = true;
           break;
         }
-        break; // Reached next executable token
+        // Reached the wrapped payload's executable (e.g. `rm` in `xargs -I {} rm -rf {}`).
+        // Breaking here hands control back to the outer loop, which analyzes this token as
+        // the next executable (recursively unwrapping it again if it is itself a wrapper).
+        break;
       }
 
       if (payloadFoundInWrapper) {
@@ -693,6 +696,10 @@ function isStatementMutatingGit(statement) {
           return true;
         }
 
+        // Only the long form counts as an explicit listing. `-l` means `--list` on git 2.20+,
+        // but on older git it meant `--create-reflog`, so `git branch -l <name>` created a
+        // branch. The ambiguous short form with a positional is denied (fail-safe); a bare
+        // `git branch -l` has no positional and stays allowed, as does `--list <pattern>`.
         const hasExplicitList = subArgs.some((a) => a === '--list' || a.startsWith('--list='));
         const BRANCH_OPTION_WITH_ARG = new Set([
           '--sort',
