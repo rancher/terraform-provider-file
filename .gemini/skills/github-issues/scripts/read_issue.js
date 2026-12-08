@@ -134,22 +134,33 @@ export function parseReadArgs(argv) {
 }
 
 /**
- * Fetches every page of a list endpoint that accepts `page` / `per_page`.
+ * Fetches every page of a list endpoint that accepts `page` / `per_page`, up to MAX_PAGES.
  * @param {Function} method - Octokit REST method
  * @param {object} params
- * @returns {Promise<object[]>}
+ * @returns {Promise<{items: object[], truncated: boolean}>} `truncated` is true when the
+ *   page limit was reached while full pages were still being returned
  */
 async function fetchAllPages(method, params) {
-  const all = [];
+  const items = [];
   for (let page = 1; page <= MAX_PAGES; page++) {
     const { data } = await method({ ...params, per_page: 100, page });
-    const items = data || [];
-    all.push(...items);
-    if (items.length < 100) {
-      break;
+    const pageItems = data || [];
+    items.push(...pageItems);
+    if (pageItems.length < 100) {
+      return { items, truncated: false };
     }
   }
-  return all;
+  return { items, truncated: true };
+}
+
+/**
+ * Builds the warning reported when a paginated list hit the page limit.
+ * @param {number} count - Items retrieved before stopping
+ * @param {string} label - Plural noun for the items
+ * @returns {string}
+ */
+function truncationWarning(count, label) {
+  return `Stopped after ${count} ${label} (page limit reached); the list may be incomplete.`;
 }
 
 /**
@@ -161,25 +172,27 @@ async function fetchAllPages(method, params) {
  * @param {object} params - Base request parameters
  * @param {number} count - Comment count reported by the issue
  * @param {number} last - Number of trailing comments wanted
- * @returns {Promise<{comments: object[], total: number}>}
+ * @returns {Promise<{comments: object[], total: number, truncated: boolean}>}
  */
 async function fetchLastComments(method, params, count, last) {
   const startIndex = Math.max(0, count - last);
   const startPage = Math.floor(startIndex / 100) + 1;
   const collected = [];
+  let truncated = true;
   for (let page = startPage; page < startPage + MAX_PAGES; page++) {
     const { data } = await method({ ...params, per_page: 100, page });
     const items = data || [];
     collected.push(...items);
     if (items.length < 100) {
+      truncated = false;
       break;
     }
   }
   if (collected.length < last && startPage > 1) {
-    const all = await fetchAllPages(method, params);
-    return { comments: all.slice(-last), total: all.length };
+    const { items: all, truncated: allTruncated } = await fetchAllPages(method, params);
+    return { comments: all.slice(-last), total: all.length, truncated: allTruncated };
   }
-  return { comments: collected.slice(-last), total: (startPage - 1) * 100 + collected.length };
+  return { comments: collected.slice(-last), total: (startPage - 1) * 100 + collected.length, truncated };
 }
 
 /**
@@ -283,11 +296,19 @@ export async function fetchRelated({ octokit, owner, repo, number }) {
   }
 
   try {
-    const events = await fetchAllPages(octokit.rest.issues.listEventsForTimeline, {
-      owner,
-      repo,
-      issue_number: number,
-    });
+    const { items: events, truncated: timelineTruncated } = await fetchAllPages(
+      octokit.rest.issues.listEventsForTimeline,
+      {
+        owner,
+        repo,
+        issue_number: number,
+      },
+    );
+    if (timelineTruncated) {
+      related.errors.push(
+        `${truncationWarning(events.length, 'timeline events')} Cross-references and commits may be missing.`,
+      );
+    }
     const seen = new Set();
     for (const ev of events) {
       if (ev.event === 'cross-referenced' && ev.source?.issue) {
@@ -342,7 +363,7 @@ export async function fetchRelated({ octokit, owner, repo, number }) {
  * @param {number} [params.last] - Only return the last N comments
  * @param {boolean} [params.related=false]
  * @param {boolean} [params.raw=false] - Keep HTML comments in bodies
- * @returns {Promise<{issue: object, body: string, reactions: object, closedBy: string|null, comments: object[], totalComments: number, related: object|null}>}
+ * @returns {Promise<{issue: object, body: string, reactions: object, closedBy: string|null, comments: object[], totalComments: number, warnings: string[], related: object|null}>}
  */
 export async function readIssue({
   octokit,
@@ -358,19 +379,23 @@ export async function readIssue({
 
   let comments = [];
   let fetchedTotal = 0;
+  const warnings = [];
   if (includeComments && (raw.comments ?? 0) > 0) {
     const params = { owner, repo, issue_number: number };
     let rawComments;
+    let truncated;
     if (last) {
-      ({ comments: rawComments, total: fetchedTotal } = await fetchLastComments(
-        octokit.rest.issues.listComments,
-        params,
-        raw.comments,
-        last,
-      ));
+      ({
+        comments: rawComments,
+        total: fetchedTotal,
+        truncated,
+      } = await fetchLastComments(octokit.rest.issues.listComments, params, raw.comments, last));
     } else {
-      rawComments = await fetchAllPages(octokit.rest.issues.listComments, params);
+      ({ items: rawComments, truncated } = await fetchAllPages(octokit.rest.issues.listComments, params));
       fetchedTotal = rawComments.length;
+    }
+    if (truncated) {
+      warnings.push(truncationWarning(fetchedTotal, 'comments'));
     }
     comments = rawComments.map((c) => ({
       id: c.id,
@@ -402,6 +427,7 @@ export async function readIssue({
     closedBy: raw.closed_by?.login || null,
     comments,
     totalComments,
+    warnings,
     related: related ? await fetchRelated({ octokit, owner, repo, number }) : null,
   };
 }
@@ -428,7 +454,7 @@ function formatRefs(items, defaultRepo) {
  * @returns {string}
  */
 export function formatIssue(result) {
-  const { issue, body, reactions, closedBy, comments, totalComments, related } = result;
+  const { issue, body, reactions, closedBy, comments, totalComments, warnings, related } = result;
   const lines = [];
 
   lines.push(`=== Issue #${issue.number}: ${issue.title} ===`);
@@ -522,6 +548,9 @@ export function formatIssue(result) {
     const shown =
       comments.length < totalComments ? `showing last ${comments.length} of ${totalComments}` : totalComments;
     lines.push('', `--- Comments (${shown}) ---`);
+    for (const w of warnings || []) {
+      lines.push(`⚠️  ${w}`);
+    }
     for (const c of comments) {
       const assoc = c.author_association && c.author_association !== 'NONE' ? ` (${c.author_association})` : '';
       lines.push('', `[Comment #${c.id}] @${c.author}${assoc} on ${formatDate(c.created_at)}:`, c.body.trim());

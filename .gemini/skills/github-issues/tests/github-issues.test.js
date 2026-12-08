@@ -487,6 +487,42 @@ test('github-issues skill - read_issue', async (t) => {
     assert.match(formatIssue(result), /Comments omitted; rerun without --no-comments/);
   });
 
+  await t.test('readIssue and fetchRelated report REST page-limit truncation', async () => {
+    const fullPage = (page) =>
+      Array.from({ length: 100 }, (_, i) => ({ id: (page - 1) * 100 + i + 1, user: { login: 'u' }, body: 'c' }));
+    const octokit = {
+      graphql: async () => ({ repository: { issue: {} } }),
+      rest: {
+        issues: {
+          get: async () => ({ data: rawIssue({ comments: 9999 }) }),
+          listComments: async ({ page }) => ({ data: fullPage(page) }),
+          listEventsForTimeline: async () => ({ data: Array.from({ length: 100 }, () => ({ event: 'labeled' })) }),
+        },
+      },
+    };
+
+    const result = await readIssue({ octokit, owner: 'o', repo: 'r', number: 1, related: true });
+    assert.strictEqual(result.comments.length, 5000);
+    assert.deepStrictEqual(result.warnings, [
+      'Stopped after 5000 comments (page limit reached); the list may be incomplete.',
+    ]);
+    assert.strictEqual(result.related.errors.length, 1);
+    assert.match(result.related.errors[0], /Stopped after 5000 timeline events .*Cross-references and commits/);
+    assert.match(formatIssue(result), /--- Comments \(5000\) ---\n⚠️ {2}Stopped after 5000 comments/);
+
+    const tail = await readIssue({ octokit, owner: 'o', repo: 'r', number: 1, last: 3 });
+    assert.strictEqual(tail.warnings.length, 1);
+    assert.match(tail.warnings[0], /page limit reached/);
+
+    const complete = await readIssue({
+      octokit: { rest: { issues: { get: octokit.rest.issues.get, listComments: async () => ({ data: [] }) } } },
+      owner: 'o',
+      repo: 'r',
+      number: 1,
+    });
+    assert.deepStrictEqual(complete.warnings, []);
+  });
+
   await t.test('formatIssue warns for pull requests and shows closed state reason', () => {
     const text = formatIssue({
       issue: {
