@@ -2,7 +2,7 @@
 import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import { Octokit } from 'octokit';
 
 export const sys = {
@@ -255,12 +255,12 @@ export function parseIssueRef(ref) {
  * Prints help and usage information.
  */
 export function printHelp() {
-  console.log(`Usage: auth.js [--repo owner/repo]
+  console.log(`Usage: auth.js [-R owner/repo]
 
 Verifies authentication and repository detection for GitHub issue scripts.
 
 Options:
-  --repo <owner/repo>          Explicit target repository
+  -R, --repo <owner/repo>      Explicit target repository
   -h, --help                   Show this help message
 
 Environment Variables:
@@ -269,18 +269,40 @@ Environment Variables:
 `);
 }
 
+/**
+ * Parses auth.js command-line arguments. Accepts `-R`, `--repo <value>`, and `--repo=<value>`.
+ * @param {Array<string>} argv
+ * @returns {{repo?: string, help: boolean}}
+ */
+export function parseAuthArgs(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      repo: { type: 'string', short: 'R' },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+    allowPositionals: false,
+    strict: true,
+  });
+  return { repo: values.repo, help: values.help };
+}
+
 async function main() {
-  const args = process.argv.slice(2);
-  if (args.includes('-h') || args.includes('--help')) {
+  let options;
+  try {
+    options = parseAuthArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`❌ ${err.message}`);
+    printHelp();
+    process.exit(1);
+  }
+  if (options.help) {
     printHelp();
     process.exit(0);
   }
 
-  const repoIdx = args.indexOf('--repo');
-  const repoOverride = repoIdx !== -1 ? args[repoIdx + 1] : undefined;
-
   try {
-    const { owner, repo } = await getRepoDetails(repoOverride);
+    const { owner, repo } = await getRepoDetails(options.repo);
     const token = await getAuthToken();
     console.log(`Repository: ${owner}/${repo}`);
     console.log(`Auth Token: ${token ? 'Detected' : 'Not found'}`);

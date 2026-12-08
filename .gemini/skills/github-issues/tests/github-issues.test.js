@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { getRepoDetails, parseIssueRef, parseRepoSpec, sys } from '../scripts/auth.js';
+import { getRepoDetails, parseAuthArgs, parseIssueRef, parseRepoSpec, sys } from '../scripts/auth.js';
 import {
   buildSearchQuery,
   formatDate,
@@ -113,6 +113,14 @@ test('github-issues skill - auth helpers', async (t) => {
     });
     assert.throws(() => parseIssueRef(''), /required/);
     assert.throws(() => parseIssueRef('abc'), /Invalid issue reference/);
+  });
+
+  await t.test('parseAuthArgs accepts -R, --repo, and --repo=', () => {
+    assert.deepStrictEqual(parseAuthArgs(['-R', 'acme/repo']), { repo: 'acme/repo', help: false });
+    assert.deepStrictEqual(parseAuthArgs(['--repo', 'acme/repo']), { repo: 'acme/repo', help: false });
+    assert.deepStrictEqual(parseAuthArgs(['--repo=acme/repo']), { repo: 'acme/repo', help: false });
+    assert.deepStrictEqual(parseAuthArgs(['-h']), { repo: undefined, help: true });
+    assert.throws(() => parseAuthArgs(['--bogus']), /Unknown option/);
   });
 
   await t.test('parseIssueRef rejects URLs on other hosts or with trailing garbage', () => {
