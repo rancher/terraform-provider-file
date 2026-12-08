@@ -94,6 +94,7 @@ export async function getOctokit(tokenOverride) {
   const octokit = new Octokit({ authStrategy });
 
   if (fallbackToken && primaryToken && primaryToken !== fallbackToken) {
+    // HTTP 401/403 responses (REST and GraphQL transport) are retried with the gh CLI token.
     octokit.hook.error('request', async (error, options) => {
       if ((error.status === 401 || error.status === 403) && activeToken !== fallbackToken) {
         activeToken = fallbackToken;
@@ -101,9 +102,38 @@ export async function getOctokit(tokenOverride) {
       }
       throw error;
     });
+
+    // GraphQL can also reject a token inside a 200 response (e.g. FORBIDDEN for SAML
+    // enforcement or missing scopes), which the request hook never sees. Retry those too.
+    const originalGraphql = octokit.graphql;
+    const graphqlWithFallback = async (query, parameters) => {
+      try {
+        return await originalGraphql(query, parameters);
+      } catch (error) {
+        if (activeToken !== fallbackToken && isGraphqlAuthError(error)) {
+          activeToken = fallbackToken;
+          return originalGraphql(query, parameters);
+        }
+        throw error;
+      }
+    };
+    octokit.graphql = Object.assign(graphqlWithFallback, originalGraphql);
   }
 
   return octokit;
+}
+
+/**
+ * Reports whether a GraphQL error is an authorization failure carried in the response payload.
+ * @param {Error & {errors?: Array<{type?: string}>}} error
+ * @returns {boolean}
+ */
+export function isGraphqlAuthError(error) {
+  return (
+    error?.name === 'GraphqlResponseError' &&
+    Array.isArray(error.errors) &&
+    error.errors.some((e) => e?.type === 'FORBIDDEN' || e?.type === 'UNAUTHORIZED')
+  );
 }
 
 /**

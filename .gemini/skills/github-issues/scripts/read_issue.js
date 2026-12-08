@@ -4,36 +4,55 @@ import { getOctokit, getRepoDetails, isMainModule, parseIssueRef } from './auth.
 import { formatDate, summarizeIssue } from './list_issues.js';
 
 const MAX_PAGES = 50;
+const RELATED_PAGE_SIZE = 100;
+
+const REF_NODE_FIELDS = `
+          number
+          title
+          state
+          url
+          repository { nameWithOwner }`;
+
+const SUB_ISSUES_CONNECTION = `subIssues(first: ${RELATED_PAGE_SIZE}, after: $subIssuesAfter) {
+        pageInfo { hasNextPage endCursor }
+        nodes {${REF_NODE_FIELDS}
+        }
+      }`;
+
+const LINKED_PRS_CONNECTION = `closedByPullRequestsReferences(first: ${RELATED_PAGE_SIZE}, after: $linkedPrsAfter, includeClosedPrs: true) {
+        pageInfo { hasNextPage endCursor }
+        nodes {${REF_NODE_FIELDS}
+        }
+      }`;
 
 const RELATED_QUERY = `
-query($owner: String!, $repo: String!, $number: Int!) {
+query($owner: String!, $repo: String!, $number: Int!, $subIssuesAfter: String, $linkedPrsAfter: String) {
   repository(owner: $owner, name: $repo) {
     issue(number: $number) {
-      parent {
-        number
-        title
-        state
-        url
-        repository { nameWithOwner }
+      parent {${REF_NODE_FIELDS}
       }
-      subIssues(first: 50) {
-        nodes {
-          number
-          title
-          state
-          url
-          repository { nameWithOwner }
-        }
-      }
-      closedByPullRequestsReferences(first: 25, includeClosedPrs: true) {
-        nodes {
-          number
-          title
-          state
-          url
-          repository { nameWithOwner }
-        }
-      }
+      ${SUB_ISSUES_CONNECTION}
+      ${LINKED_PRS_CONNECTION}
+    }
+  }
+}
+`;
+
+const SUB_ISSUES_PAGE_QUERY = `
+query($owner: String!, $repo: String!, $number: Int!, $subIssuesAfter: String) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      ${SUB_ISSUES_CONNECTION}
+    }
+  }
+}
+`;
+
+const LINKED_PRS_PAGE_QUERY = `
+query($owner: String!, $repo: String!, $number: Int!, $linkedPrsAfter: String) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      ${LINKED_PRS_CONNECTION}
     }
   }
 }
@@ -179,6 +198,31 @@ function normalizeRefNode(node) {
 }
 
 /**
+ * Follows a GraphQL connection's cursors until every node is collected or MAX_PAGES is reached.
+ * @param {object} params
+ * @param {Function} params.octokit - Octokit instance (uses `graphql`)
+ * @param {object} [params.first] - The connection from the initial query ({pageInfo, nodes})
+ * @param {string} params.query - Query that fetches one page of the connection
+ * @param {string} params.cursorVar - Name of the `after` cursor variable in the query
+ * @param {string} params.field - Connection field name under `repository.issue`
+ * @param {object} params.variables - Base query variables
+ * @returns {Promise<{nodes: object[], truncated: boolean}>}
+ */
+async function paginateConnection({ octokit, first, query, cursorVar, field, variables }) {
+  const nodes = [...(first?.nodes || [])];
+  let pageInfo = first?.pageInfo;
+  let pages = 1;
+  while (pageInfo?.hasNextPage && pageInfo.endCursor && pages < MAX_PAGES) {
+    const res = await octokit.graphql(query, { ...variables, [cursorVar]: pageInfo.endCursor });
+    const conn = res?.repository?.issue?.[field];
+    nodes.push(...(conn?.nodes || []));
+    pageInfo = conn?.pageInfo;
+    pages++;
+  }
+  return { nodes, truncated: Boolean(pageInfo?.hasNextPage) };
+}
+
+/**
  * Collects related items for an issue: parent / sub-issues, linked closing PRs (GraphQL),
  * and cross-references and referencing commits from the issue timeline (REST).
  * Each source is fetched independently; failures are reported in `errors` rather than thrown.
@@ -202,8 +246,38 @@ export async function fetchRelated({ octokit, owner, repo, number }) {
     if (node?.parent) {
       related.parent = normalizeRefNode(node.parent);
     }
-    related.subIssues = (node?.subIssues?.nodes || []).map(normalizeRefNode);
-    related.linkedPullRequests = (node?.closedByPullRequestsReferences?.nodes || []).map(normalizeRefNode);
+    const connections = [
+      {
+        field: 'subIssues',
+        target: 'subIssues',
+        query: SUB_ISSUES_PAGE_QUERY,
+        cursorVar: 'subIssuesAfter',
+        label: 'sub-issues',
+      },
+      {
+        field: 'closedByPullRequestsReferences',
+        target: 'linkedPullRequests',
+        query: LINKED_PRS_PAGE_QUERY,
+        cursorVar: 'linkedPrsAfter',
+        label: 'linked pull requests',
+      },
+    ];
+    for (const conn of connections) {
+      const { nodes, truncated } = await paginateConnection({
+        octokit,
+        first: node?.[conn.field],
+        query: conn.query,
+        cursorVar: conn.cursorVar,
+        field: conn.field,
+        variables: { owner, repo, number },
+      });
+      related[conn.target] = nodes.map(normalizeRefNode);
+      if (truncated) {
+        related.errors.push(
+          `Only the first ${nodes.length} ${conn.label} were retrieved (page limit reached); the list is incomplete.`,
+        );
+      }
+    }
   } catch (err) {
     related.errors.push(`GraphQL relationships unavailable: ${err.message}`);
   }
