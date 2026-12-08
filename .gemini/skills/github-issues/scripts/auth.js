@@ -227,7 +227,11 @@ export function parseIssueRef(ref) {
     throw new Error('An issue number, owner/repo#number reference, or issue URL is required.');
   }
 
-  const urlMatch = value.match(/github\.com\/([^/\s]+)\/([^/\s]+)\/(?:issues|pull)\/(\d+)/);
+  // Anchored to the full URL so another host or a string that merely contains a GitHub path
+  // is rejected instead of silently targeting a different repository.
+  const urlMatch = value.match(
+    /^https?:\/\/(?:www\.)?github\.com\/([^/\s?#]+)\/([^/\s?#]+)\/(?:issues|pull)\/(\d+)(?:[/?#]\S*)?$/i,
+  );
   if (urlMatch) {
     return { owner: urlMatch[1], repo: urlMatch[2], number: parseInt(urlMatch[3], 10) };
   }

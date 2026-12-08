@@ -114,6 +114,18 @@ test('github-issues skill - auth helpers', async (t) => {
     assert.throws(() => parseIssueRef(''), /required/);
     assert.throws(() => parseIssueRef('abc'), /Invalid issue reference/);
   });
+
+  await t.test('parseIssueRef rejects URLs on other hosts or with trailing garbage', () => {
+    assert.deepStrictEqual(parseIssueRef('https://www.github.com/acme/repo/issues/9?x=1'), {
+      owner: 'acme',
+      repo: 'repo',
+      number: 9,
+    });
+    assert.throws(() => parseIssueRef('https://not.example/github.com/acme/repo/issues/9'), /Invalid issue reference/);
+    assert.throws(() => parseIssueRef('https://evilgithub.com/acme/repo/issues/9'), /Invalid issue reference/);
+    assert.throws(() => parseIssueRef('see github.com/acme/repo/issues/9'), /Invalid issue reference/);
+    assert.throws(() => parseIssueRef('https://github.com/acme/repo/issues/9abc'), /Invalid issue reference/);
+  });
 });
 
 test('github-issues skill - list_issues', async (t) => {
@@ -227,6 +239,29 @@ test('github-issues skill - list_issues', async (t) => {
     );
   });
 
+  await t.test('listIssues paginates milestones to resolve titles beyond the first page', async () => {
+    const pages = [];
+    let captured;
+    const firstPage = Array.from({ length: 100 }, (_, i) => ({ title: `m${i}`, number: i + 1 }));
+    const octokit = {
+      rest: {
+        issues: {
+          listMilestones: async (params) => {
+            pages.push(params.page);
+            return { data: params.page === 1 ? firstPage : [{ title: 'Late', number: 250 }] };
+          },
+          listForRepo: async (params) => {
+            captured = params;
+            return { data: [] };
+          },
+        },
+      },
+    };
+    await listIssues({ octokit, owner: 'o', repo: 'r', options: parseListArgs(['-m', 'late']) });
+    assert.strictEqual(captured.milestone, 250);
+    assert.deepStrictEqual(pages, [1, 2]);
+  });
+
   await t.test('listIssues uses the search API with advanced search when a query is provided', async () => {
     let captured;
     const octokit = {
@@ -294,7 +329,7 @@ test('github-issues skill - read_issue', async (t) => {
     assert.strictEqual(cleanBody(null), '');
   });
 
-  await t.test('readIssue fetches all comment pages and honours --last', async () => {
+  await t.test('readIssue fetches only the trailing comment page for --last', async () => {
     const all = Array.from({ length: 150 }, (_, i) => ({
       id: i + 1,
       user: { login: `user${i}` },
@@ -315,7 +350,7 @@ test('github-issues skill - read_issue', async (t) => {
       },
     };
     const result = await readIssue({ octokit, owner: 'o', repo: 'r', number: 1, last: 2 });
-    assert.deepStrictEqual(pages, [1, 2]);
+    assert.deepStrictEqual(pages, [2]);
     assert.strictEqual(result.totalComments, 150);
     assert.deepStrictEqual(
       result.comments.map((c) => c.body),
@@ -330,6 +365,48 @@ test('github-issues skill - read_issue', async (t) => {
     assert.match(text, /--- Comments \(showing last 2 of 150\) ---/);
     assert.match(text, /\[Comment #150\] @user149 on 2026-01-01 00:00 UTC:\ncomment 150/);
     assert.match(text, /Reactions: {2}👍 3 {2}❤️ 1/);
+  });
+
+  await t.test('readIssue --last handles page boundaries, stale counts, and deletions', async () => {
+    const makeComments = (n) =>
+      Array.from({ length: n }, (_, i) => ({ id: i + 1, user: { login: 'u' }, body: `comment ${i + 1}` }));
+    const run = async ({ reported, actual, last }) => {
+      const all = makeComments(actual);
+      const pages = [];
+      const octokit = {
+        rest: {
+          issues: {
+            get: async () => ({ data: rawIssue({ comments: reported }) }),
+            listComments: async ({ page, per_page: perPage }) => {
+              pages.push(page);
+              return { data: all.slice((page - 1) * perPage, page * perPage) };
+            },
+          },
+        },
+      };
+      const result = await readIssue({ octokit, owner: 'o', repo: 'r', number: 1, last });
+      return { pages, result, bodies: result.comments.map((c) => c.body) };
+    };
+
+    const spanning = await run({ reported: 250, actual: 250, last: 60 });
+    assert.deepStrictEqual(spanning.pages, [2, 3]);
+    assert.strictEqual(spanning.bodies.length, 60);
+    assert.strictEqual(spanning.bodies[0], 'comment 191');
+    assert.strictEqual(spanning.result.totalComments, 250);
+
+    const stale = await run({ reported: 150, actual: 210, last: 2 });
+    assert.deepStrictEqual(stale.pages, [2, 3]);
+    assert.deepStrictEqual(stale.bodies, ['comment 209', 'comment 210']);
+    assert.strictEqual(stale.result.totalComments, 210);
+
+    const deleted = await run({ reported: 150, actual: 100, last: 2 });
+    assert.deepStrictEqual(deleted.pages, [2, 1, 2]);
+    assert.deepStrictEqual(deleted.bodies, ['comment 99', 'comment 100']);
+    assert.strictEqual(deleted.result.totalComments, 100);
+
+    const full = await run({ reported: 150, actual: 150, last: undefined });
+    assert.deepStrictEqual(full.pages, [1, 2]);
+    assert.strictEqual(full.bodies.length, 150);
   });
 
   await t.test('readIssue skips comment requests when disabled or empty', async () => {

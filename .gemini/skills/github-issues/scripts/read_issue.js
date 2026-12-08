@@ -134,6 +134,36 @@ async function fetchAllPages(method, params) {
 }
 
 /**
+ * Fetches only the trailing comment page(s) needed to return the last N comments.
+ * Uses the issue's comment count to pick the starting page, keeps paging while full pages
+ * come back (the count can be stale), and falls back to a full fetch if deletions left
+ * fewer comments than requested.
+ * @param {Function} method - Octokit list comments method
+ * @param {object} params - Base request parameters
+ * @param {number} count - Comment count reported by the issue
+ * @param {number} last - Number of trailing comments wanted
+ * @returns {Promise<{comments: object[], total: number}>}
+ */
+async function fetchLastComments(method, params, count, last) {
+  const startIndex = Math.max(0, count - last);
+  const startPage = Math.floor(startIndex / 100) + 1;
+  const collected = [];
+  for (let page = startPage; page < startPage + MAX_PAGES; page++) {
+    const { data } = await method({ ...params, per_page: 100, page });
+    const items = data || [];
+    collected.push(...items);
+    if (items.length < 100) {
+      break;
+    }
+  }
+  if (collected.length < last && startPage > 1) {
+    const all = await fetchAllPages(method, params);
+    return { comments: all.slice(-last), total: all.length };
+  }
+  return { comments: collected.slice(-last), total: (startPage - 1) * 100 + collected.length };
+}
+
+/**
  * Normalizes a GraphQL issue/PR reference node.
  * @param {object} node
  * @returns {object}
@@ -253,12 +283,21 @@ export async function readIssue({
   const { data: raw } = await octokit.rest.issues.get({ owner, repo, issue_number: number });
 
   let comments = [];
+  let fetchedTotal = 0;
   if (includeComments && (raw.comments ?? 0) > 0) {
-    const rawComments = await fetchAllPages(octokit.rest.issues.listComments, {
-      owner,
-      repo,
-      issue_number: number,
-    });
+    const params = { owner, repo, issue_number: number };
+    let rawComments;
+    if (last) {
+      ({ comments: rawComments, total: fetchedTotal } = await fetchLastComments(
+        octokit.rest.issues.listComments,
+        params,
+        raw.comments,
+        last,
+      ));
+    } else {
+      rawComments = await fetchAllPages(octokit.rest.issues.listComments, params);
+      fetchedTotal = rawComments.length;
+    }
     comments = rawComments.map((c) => ({
       id: c.id,
       author: c.user?.login || 'ghost',
@@ -269,7 +308,7 @@ export async function readIssue({
       body: cleanBody(c.body, keepRaw),
     }));
   }
-  const totalComments = includeComments ? comments.length : (raw.comments ?? 0);
+  const totalComments = includeComments ? fetchedTotal : (raw.comments ?? 0);
   if (last && comments.length > last) {
     comments = comments.slice(-last);
   }
